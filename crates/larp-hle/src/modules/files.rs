@@ -200,6 +200,19 @@ fn wide(path: *const u16) -> Wide {
     Wide(path, host)
 }
 
+/// A NUL-terminated wide path as text, for a log line.
+fn shown(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated path.
+    let path = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len)
+    };
+    String::from_utf16_lossy(path)
+}
+
 /// Every title path at trace level, with the host path if rewritten.
 fn trace(path: &[u16], host: Option<&[u16]>) {
     tracing::trace!(
@@ -253,6 +266,50 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// `LARP_FILE_BUFFERED` (on unless `0`): an open that asks for no write
+/// access and no overlapped I/O goes to the host without
+/// `FILE_FLAG_NO_BUFFERING` and `FILE_FLAG_RANDOM_ACCESS`, so the host's file
+/// cache and read-ahead serve its reads. The title opens each of its
+/// archives a second time unbuffered, and while it loads reads them in some
+/// 80,000 small synchronous `ReadFile` calls, one after another: unbuffered,
+/// each waits for the drive. VIctory-NVIDIA measured the same change
+/// (def7cda6): about 1 ms a call on a SATA SSD before, 4 us after, and the
+/// world's first frame 129-139 s after the start before, 47-48 s after.
+/// The bytes read are the same. Opens that may write keep their flags, and
+/// so do overlapped ones.
+fn host_flags(path: impl FnOnce() -> String, access: u32, flags: u32) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let on = *ON.get_or_init(|| std::env::var_os("LARP_FILE_BUFFERED").is_none_or(|v| v != "0"));
+    let sent = buffered(access, flags, on);
+    if sent != flags {
+        SAID.call_once(|| {
+            tracing::info!(
+                path = path(),
+                flags = format_args!("{flags:#010x}"),
+                sent = format_args!("{sent:#010x}"),
+                "title files: read-only opens go through the host's file cache (LARP_FILE_BUFFERED=0 keeps the title's flags)"
+            );
+        });
+    }
+    sent
+}
+
+/// The flags a title open goes to the host with ([`host_flags`]).
+fn buffered(access: u32, flags: u32, on: bool) -> u32 {
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    /// GENERIC_WRITE, GENERIC_ALL, MAXIMUM_ALLOWED, FILE_WRITE_DATA and
+    /// FILE_APPEND_DATA.
+    const WRITES: u32 = 0x4000_0000 | 0x1000_0000 | 0x0200_0000 | 0x2 | 0x4;
+    if on && access & WRITES == 0 && flags & OVERLAPPED == 0 {
+        flags & !(NO_BUFFERING | RANDOM_ACCESS)
+    } else {
+        flags
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -263,6 +320,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = host_flags(|| shown(p.ptr()), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -283,6 +341,16 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let shown_narrow = || {
+        if path.is_null() {
+            return String::new();
+        }
+        // SAFETY: the title passes a NUL-terminated path.
+        unsafe { CStr::from_ptr(path) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let flags = host_flags(shown_narrow, access, flags);
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -318,6 +386,25 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    // CREATEFILE2_EXTENDED_PARAMETERS: dwSize, dwFileAttributes, dwFileFlags,
+    // dwSecurityQosFlags, then two pointers (32 bytes). Its flags go to the
+    // host as `host_flags` says, in a copy.
+    let mut copy = [0u8; 32];
+    let mut params = params;
+    if !params.is_null() {
+        // SAFETY: the title's parameter block, whose first word is its size.
+        let size = unsafe { params.cast::<u32>().read_unaligned() } as usize;
+        if (12..=copy.len()).contains(&size) {
+            // SAFETY: `size` bytes of the title's block.
+            unsafe { std::ptr::copy_nonoverlapping(params.cast::<u8>(), copy.as_mut_ptr(), size) };
+            let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
+            let sent = host_flags(|| shown(p.ptr()), access, flags);
+            if sent != flags {
+                copy[8..12].copy_from_slice(&sent.to_le_bytes());
+                params = copy.as_ptr().cast();
+            }
+        }
+    }
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -793,5 +880,40 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::buffered;
+
+    const READ: u32 = 0x8000_0000;
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const RANDOM_ACCESS: u32 = 0x1000_0000;
+    const OVERLAPPED: u32 = 0x4000_0000;
+
+    #[test]
+    fn read_only_opens_lose_no_buffering_and_random_access() {
+        assert_eq!(buffered(READ, NO_BUFFERING, true), 0);
+        assert_eq!(
+            buffered(READ, NO_BUFFERING | RANDOM_ACCESS | 0x80, true),
+            0x80
+        );
+        // Switched off: the title's flags.
+        assert_eq!(buffered(READ, NO_BUFFERING, false), NO_BUFFERING);
+    }
+
+    #[test]
+    fn writing_and_overlapped_opens_keep_their_flags() {
+        assert_eq!(
+            buffered(READ | 0x4000_0000, NO_BUFFERING, true),
+            NO_BUFFERING
+        );
+        assert_eq!(buffered(0x2, NO_BUFFERING, true), NO_BUFFERING);
+        assert_eq!(buffered(0x1000_0000, RANDOM_ACCESS, true), RANDOM_ACCESS);
+        assert_eq!(
+            buffered(READ, OVERLAPPED | NO_BUFFERING, true),
+            OVERLAPPED | NO_BUFFERING
+        );
     }
 }
